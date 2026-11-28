@@ -1,0 +1,13 @@
+{
+  "max_cer_regression": 0.005,
+  "min_exact_improvement": 0.0,
+  "max_region_regression": 0.02,
+  "min_region_samples": 10,
+  "min_feedback_samples": 10,
+  "require_feedback_no_regression": true,
+  "max_degraded_cer_regression": 0.005,
+  "min_degraded_exact_improvement": 0.0,
+  "min_degraded_samples": 20,
+  "max_layout_regression": 0.05,
+  "min_layout_samples": 20
+}

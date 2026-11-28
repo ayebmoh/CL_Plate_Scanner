@@ -1,0 +1,11 @@
+.git
+.github
+mobile
+sample
+backend/.venv
+backend/.cache
+backend/__pycache__
+backend/data
+backend/training
+**/*.pyc
+**/.env

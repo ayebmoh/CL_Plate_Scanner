@@ -1,0 +1,12 @@
+-r ../requirements.txt
+albumentations==2.0.8
+click==8.5.1
+keras==3.12.4
+matplotlib==3.10.8
+onnx>=1.15,<2
+onnxslim>=0.1.56,<1
+pandas==2.3.3
+pydantic==2.14.3
+tensorboard==2.21.0
+tensorflow==2.21.0
+tf2onnx>=1.16.1,<2

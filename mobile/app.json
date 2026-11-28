@@ -1,0 +1,46 @@
+{
+  "expo": {
+    "name": "License Plate Scanner",
+    "slug": "license-plate-scanner",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true
+    },
+    "android": {
+      "softwareKeyboardLayoutMode": "resize",
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.READ_MEDIA_IMAGES"
+      ],
+      "blockedPermissions": [
+        "android.permission.RECORD_AUDIO"
+      ],
+      "adaptiveIcon": {
+        "backgroundColor": "#F4F7F8"
+      },
+      "package": "com.thebananakaka.licenseplatescanner"
+    },
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow License Plate Scanner to select a car photo."
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow License Plate Scanner to scan a car plate.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ],
+      "onnxruntime-react-native",
+      "expo-status-bar",
+      "expo-asset"
+    ]
+  }
+}
