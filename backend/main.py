@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 import json
 import logging
 import os
+import re
 import secrets
 from time import perf_counter
 from typing import Annotated, Any, Literal
@@ -183,6 +184,10 @@ def process_image(image) -> dict:
             None if tunisian_confidence is None else round(tunisian_confidence, 3),
         )
     has_alpha_text = any(character.isalpha() for character in (plate_number or ""))
+    if region == "Tunisia" and plate_number:
+        compact_tunisian = re.sub(r"\s+", "", plate_number).upper()
+        if re.fullmatch(r"\d{1,6}", compact_tunisian):
+            plate_number = f"{compact_tunisian}N"
     if region != "Tunisia" and not has_alpha_text and (
         not plate_number
         or sum(character.isdigit() for character in plate_number) < 4
