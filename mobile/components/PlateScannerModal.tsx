@@ -28,37 +28,36 @@ import {
 } from "../services/plateDetector";
 import type { CaptureOutcome, ScanCapture, SelectedPhoto } from "../types/scan";
 
-const FIRST_SAMPLE_MS = 250;
-const IDLE_SAMPLE_MS = 520;
-const TRACKING_SAMPLE_MS = 260;
-const DETECTION_THRESHOLD = 0.4;
-// Two matching frames are the normal confirmation. A very clear single frame
-// may still lock immediately, but the bar is high enough that a stray box does
-// not fire the shutter.
-const INSTANT_LOCK_CONFIDENCE = 0.85;
-const MIN_PLATE_SIZE_RATIO = 0.03;
+const FIRST_SAMPLE_MS = 120;
+const IDLE_SAMPLE_MS = 320;
+const TRACKING_SAMPLE_MS = 140;
+const DETECTION_THRESHOLD = 0.35;
+// A confident single detection captures immediately; weaker detections need two
+// matching frames so a stray box never triggers the shutter.
+const INSTANT_LOCK_CONFIDENCE = 0.82;
+const MIN_PLATE_SIZE_RATIO = 0.025;
 const STABLE_HITS = 2;
 const MAX_HITS = 3;
 const HIT_IOU = 0.15;
 const MAX_MISSES = 4;
-const DETECTION_FRAME_SIZE = 384;
-const ZOOM_RETRY_CONFIDENCE = 0.75;
+const DETECTION_FRAME_SIZE = 320;
+const ZOOM_RETRY_CONFIDENCE = 0.7;
 const ZOOM_REGION_PADDING = 0.55;
-// Match the network input exactly: the crop is resized once, then letterboxed
-// with scale 1, so no second resample blurs the plate.
 const ZOOM_INPUT_SIZE = 384;
 const CENTER_CROP_RATIO = 0.66;
 const UPLOAD_LONG_EDGE = 1_920;
-// If the detector has not confirmed a plate by then, the shutter appears so the
-// user can take the photo manually instead of waiting indefinitely.
-const MANUAL_FALLBACK_MS = 6_000;
+// If no plate is confirmed by then, the manual shutter appears.
+const MANUAL_FALLBACK_MS = 5_000;
 const GUIDE_WIDTH_RATIO = 0.86;
 const GUIDE_ASPECT = 4.2;
-// The final reticle is the backend's box padded only slightly, then held for a
-// beat so the user sees it land exactly on the plate before the result opens.
-const CONFIRM_PADDING = 8;
-const CONFIRM_HOLD_MS = 380;
-const TOAST_MS = 3_400;
+const DETECT_PADDING = 10;
+const CONFIRM_HOLD_MS = 250;
+const TOAST_MS = 3_000;
+const MIN_ZOOM = 1;
+const MAX_ZOOM = 3;
+const ZOOM_STEP = 0.5;
+// Extra bottom padding so Android's navigation buttons never hide the shutter.
+const ANDROID_NAV_BAR_PX = 60;
 
 /** Box in 0..1 coordinates, so hits survive changes of capture resolution. */
 function normalizeBox(box: PlateBox, width: number, height: number): PlateBox {
@@ -79,12 +78,6 @@ function denormalizeBox(box: PlateBox, width: number, height: number): PlateBox 
   };
 }
 
-/**
- * Grow a box by `pad` of its own size on every side, clamped to the image.
- * A generous pad is deliberate: an oblique plate often shows up as a corner or
- * a skewed sliver, so the retry crop has to include the whole plate plus some
- * surrounding car body to give the detector context.
- */
 function padRegion(box: PlateBox, pad: number, imageWidth: number, imageHeight: number): Rect {
   const boxWidth = Math.abs(box.x2 - box.x1);
   const boxHeight = Math.abs(box.y2 - box.y1);
@@ -113,8 +106,6 @@ function isUsableDetection(detection: PlateDetection | null): detection is Plate
   if (!detection) return false;
   const width = Math.abs(detection.box.x2 - detection.box.x1);
   const height = Math.abs(detection.box.y2 - detection.box.y1);
-  // Longest side, not width: a plate turned away from the sensor projects as a
-  // narrow, tall shape and a width-only gate throws those detections away.
   return (
     detection.confidence >= DETECTION_THRESHOLD &&
     Math.max(width, height) / detection.imageWidth >= MIN_PLATE_SIZE_RATIO
@@ -145,18 +136,22 @@ export function PlateScannerModal({
   const cameraRef = useRef<CameraView>(null);
   const [layout, setLayout] = useState({ width: 0, height: 0 });
   const [cameraReady, setCameraReady] = useState(false);
+  const [cameraMaxZoom, setCameraMaxZoom] = useState(MAX_ZOOM);
+  const [zoom, setZoom] = useState(MIN_ZOOM);
   const [torch, setTorch] = useState(false);
+
+  // The border the user sees right after the local detector finds a plate.
+  const [detectedRect, setDetectedRect] = useState<Rect | null>(null);
+  // The final reticle drawn while the backend reads the captured photo.
   const [lockedRect, setLockedRect] = useState<Rect | null>(null);
-  const [currentDetectionBox, setCurrentDetectionBox] = useState<Rect | null>(null);
   const [frozenUri, setFrozenUri] = useState<string | null>(null);
+  const [capturing, setCapturing] = useState(false);
   const [reading, setReading] = useState(false);
-  const [confirming, setConfirming] = useState(false);
   const [showShutter, setShowShutter] = useState(false);
   const [scanRun, setScanRun] = useState(0);
   const [toast, setToast] = useState<{ text: string; manual: boolean } | null>(null);
 
   const busyRef = useRef(false);
-  const lockedRef = useRef(false);
   const hitRef = useRef<{ box: PlateBox; count: number } | null>(null);
   const lastBoxRef = useRef<PlateBox | null>(null);
   const missRef = useRef(0);
@@ -195,20 +190,19 @@ export function PlateScannerModal({
   }, []);
 
   const returnToLiveView = useCallback(() => {
-    lockedRef.current = false;
     hitRef.current = null;
     lastBoxRef.current = null;
     missRef.current = 0;
+    setDetectedRect(null);
     setLockedRect(null);
     setFrozenUri(null);
+    setCapturing(false);
     setReading(false);
-    setConfirming(false);
     setShowShutter(true);
   }, []);
 
   const resetScanner = useCallback(() => {
     busyRef.current = false;
-    lockedRef.current = false;
     hitRef.current = null;
     lastBoxRef.current = null;
     missRef.current = 0;
@@ -216,11 +210,13 @@ export function PlateScannerModal({
     manualRequestRef.current = false;
     unreadableRef.current = 0;
     startedRef.current = Date.now();
+    setDetectedRect(null);
     setLockedRect(null);
     setFrozenUri(null);
+    setCapturing(false);
     setReading(false);
-    setConfirming(false);
     setTorch(false);
+    setZoom(MIN_ZOOM);
     setShowShutter(false);
     clearToast();
   }, [clearToast]);
@@ -228,20 +224,20 @@ export function PlateScannerModal({
   useEffect(() => {
     if (visible) {
       resetScanner();
-    } else if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
+      setCameraReady(false);
+    } else {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      busyRef.current = false;
+      setDetectedRect(null);
+      setLockedRect(null);
+      setFrozenUri(null);
+      setCapturing(false);
+      setReading(false);
     }
   }, [resetScanner, visible]);
-
-  useEffect(() => {
-    if (!visible) {
-      setShowShutter(false);
-      return;
-    }
-    const timer = setTimeout(() => setShowShutter(true), MANUAL_FALLBACK_MS);
-    return () => clearTimeout(timer);
-  }, [visible]);
 
   useEffect(
     () => () => {
@@ -253,7 +249,7 @@ export function PlateScannerModal({
 
   const publishCapture = useCallback(
     async (shot: CameraCapturedPicture, detectorConfidence: number | null): Promise<boolean> => {
-      setReading(true);
+      setCapturing(true);
       setFrozenUri(shot.uri);
       let uploadUri: string | null = null;
       let handedOff = false;
@@ -278,13 +274,10 @@ export function PlateScannerModal({
           scanId: `scan_${Date.now().toString(36)}`,
           elapsedMs: Date.now() - startedRef.current,
         });
-        // The app now owns this file: it needs it for the result preview and for
-        // the "Enter the plate" fallback, which uploads the same photo with the
-        // corrected text. The app deletes it when the next capture replaces it.
         handedOff = true;
         if (outcome.ok) {
-          // Show the reticle only now, driven by the backend's own box, so it
-          // lands on the plate that was actually read instead of a local guess.
+          // Draw the final reticle from the backend's own box so the border
+          // lands exactly on the plate the server actually read.
           const confirmed = outcome.plate;
           if (confirmed && layout.width > 0 && layout.height > 0) {
             const rect = detectionToPreviewRect(
@@ -297,9 +290,9 @@ export function PlateScannerModal({
               layout.width,
               layout.height,
             );
-            setReading(false);
-            setConfirming(true);
-            setLockedRect(padPreviewRect(rect, CONFIRM_PADDING, layout.width, layout.height));
+            setCapturing(false);
+            setReading(true);
+            setLockedRect(padPreviewRect(rect, DETECT_PADDING, layout.width, layout.height));
             await new Promise<void>((resolve) => {
               setTimeout(resolve, CONFIRM_HOLD_MS);
             });
@@ -312,7 +305,9 @@ export function PlateScannerModal({
         if (outcome.reason === "unreadable") {
           const repeated = unreadableRef.current >= 2;
           showToast(
-            repeated ? "Still not clear — enter the plate instead" : "Couldn't read that plate — try again",
+            repeated
+              ? "No clear plate found — move closer and take a sharper photo"
+              : "No plate detected — move closer and try again",
             repeated,
           );
         } else {
@@ -333,209 +328,12 @@ export function PlateScannerModal({
     [layout.height, layout.width, returnToLiveView, showToast],
   );
 
-  useEffect(() => {
-    if (!visible || !cameraReady || !detector || layout.width === 0 || layout.height === 0) {
-      return;
-    }
-    let cancelled = false;
-
-    const sample = async () => {
-      if (cancelled || busyRef.current || lockedRef.current) return;
-      const camera = cameraRef.current;
-      if (!camera) {
-        // The native view can still be attaching right after the modal reopens.
-        if (!cancelled) timerRef.current = setTimeout(() => void sample(), 400);
-        return;
-      }
-      busyRef.current = true;
-      let snapshotUri: string | null = null;
-      let smallUri: string | null = null;
-      let nextDelay = IDLE_SAMPLE_MS;
-      try {
-        const snapshot = await camera.takePictureAsync({
-          quality: 0.8,
-          shutterSound: false,
-          exif: false,
-        });
-        if (cancelled || !snapshot) return;
-        snapshotUri = snapshot.uri;
-        const small = await ImageManipulator.manipulateAsync(
-          snapshot.uri,
-          [resizeAction(snapshot.width, snapshot.height, DETECTION_FRAME_SIZE)],
-          { compress: 0.6, format: ImageManipulator.SaveFormat.JPEG },
-        );
-        smallUri = small.uri;
-        const wide = await detectPlateFrame(detector, small.uri);
-        if (cancelled || lockedRef.current) return;
-
-        // The full-frame pass is cheap, but at 384 px a distant or angled plate
-        // is only a few pixels wide inside the network. When it is weak or
-        // missing, retry on a crop of the full-resolution still so the plate
-        // fills the model input instead of being thrown away after a low score.
-        // Two crops at most: the first is a coarse guess, the second tightens
-        // around whatever the first found. A strong wide read skips both.
-        let best = wide;
-        let hintBox = wide
-          ? denormalizeBox(
-              normalizeBox(wide.box, wide.imageWidth, wide.imageHeight),
-              snapshot.width,
-              snapshot.height,
-            )
-          : lastBoxRef.current
-            ? denormalizeBox(lastBoxRef.current, snapshot.width, snapshot.height)
-            : null;
-        let hintPad = wide ? ZOOM_REGION_PADDING : ZOOM_REGION_PADDING * 2;
-
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          if (isUsableDetection(best) && best.confidence >= ZOOM_RETRY_CONFIDENCE) break;
-          const region = hintBox
-            ? padRegion(hintBox, hintPad, snapshot.width, snapshot.height)
-            : centerRegion(snapshot.width, snapshot.height, CENTER_CROP_RATIO);
-          let zoomed: PlateDetection | null = null;
-          try {
-            zoomed = await detectPlateInRegion(
-              detector,
-              snapshot.uri,
-              region,
-              snapshot.width,
-              snapshot.height,
-              ZOOM_INPUT_SIZE,
-            );
-          } catch {
-            // Cropping is best effort. If the device rejects the crop, keep
-            // whatever the full-frame pass already found instead of dropping
-            // the whole sample.
-            break;
-          }
-          if (cancelled || lockedRef.current) return;
-          if (!zoomed) break;
-          if (!best || zoomed.confidence > best.confidence) best = zoomed;
-          const nextHint = denormalizeBox(
-            normalizeBox(zoomed.box, zoomed.imageWidth, zoomed.imageHeight),
-            snapshot.width,
-            snapshot.height,
-          );
-          // If the crop did not move the box, a second crop would repeat the
-          // exact same inference; stop here.
-          if (hintBox && normalizedBoxIoU(nextHint, hintBox) > 0.9) break;
-          hintBox = nextHint;
-          hintPad = ZOOM_REGION_PADDING;
-        }
-
-        // Keep sampling at the fast cadence whenever anything is on screen,
-        // even a weak read, and remember it as the seed for the next sample.
-        if (best) {
-          nextDelay = TRACKING_SAMPLE_MS;
-          lastBoxRef.current = normalizeBox(best.box, best.imageWidth, best.imageHeight);
-        }
-
-        const detection = isUsableDetection(best) ? best : null;
-
-        if (!detection) {
-          missRef.current += 1;
-          // Decay instead of resetting: one bad frame in a shaky sequence must
-          // not wipe the progress the scanner has already built up.
-          const previous = hitRef.current;
-          if (previous) {
-            const decayed = previous.count - 1;
-            hitRef.current = decayed > 0 ? { ...previous, count: decayed } : null;
-          }
-          if (missRef.current >= MAX_MISSES) {
-            hitRef.current = null;
-            lastBoxRef.current = null;
-          }
-          // Nothing is drawn until a plate is confirmed, so there is no
-          // flickering box or "hold steady" text to clear here.
-          return;
-        }
-
-        missRef.current = 0;
-        sampleErrorRef.current = 0;
-        nextDelay = TRACKING_SAMPLE_MS;
-        const normalized = normalizeBox(
-          detection.box,
-          detection.imageWidth,
-          detection.imageHeight,
-        );
-        lastBoxRef.current = normalized;
-        const previous = hitRef.current;
-        // A looser IoU tolerance (and normalised boxes) keeps a moving/oblique
-        // plate on the same hit streak while the hand drifts.
-        const samePlate = previous !== null && normalizedBoxIoU(previous.box, normalized) > HIT_IOU;
-        const count = samePlate ? Math.min(MAX_HITS, previous.count + 1) : 1;
-        hitRef.current = { box: normalized, count };
-
-        // Only a confirmed plate triggers the capture. The reticle is not drawn
-        // here: it appears later, from the backend's verified box, so a local
-        // false positive can never put the border on the wrong part of the car.
-        const shouldLock = count >= STABLE_HITS || detection.confidence >= INSTANT_LOCK_CONFIDENCE;
-        if (!shouldLock) return;
-
-        lockedRef.current = true;
-        const full = await camera.takePictureAsync({
-          quality: 0.95,
-          shutterSound: false,
-          exif: false,
-        });
-        if (cancelled) return;
-        if (!full) {
-          lockedRef.current = false;
-          return;
-        }
-        await publishCapture(full, detection.confidence);
-      } catch {
-        // Camera frames fail occasionally on both platforms. Keep sampling
-        // quietly; only surface a message if it keeps happening.
-        sampleErrorRef.current += 1;
-        if (sampleErrorRef.current === 3) {
-          showToast("The camera is struggling — you can take the photo manually");
-          setShowShutter(true);
-        }
-      } finally {
-        await removeTemporaryImage(smallUri);
-        await removeTemporaryImage(snapshotUri);
-        busyRef.current = false;
-        if (!cancelled && manualRequestRef.current) {
-          manualRequestRef.current = false;
-          await captureManuallyRef.current();
-          return;
-        }
-        if (!cancelled && !lockedRef.current) {
-          timerRef.current = setTimeout(() => void sample(), nextDelay);
-        }
-      }
-    };
-
-    timerRef.current = setTimeout(() => void sample(), FIRST_SAMPLE_MS);
-    return () => {
-      cancelled = true;
-      if (timerRef.current) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-  }, [
-    cameraReady,
-    detector,
-    layout.height,
-    layout.width,
-    publishCapture,
-    scanRun,
-    showToast,
-    visible,
-  ]);
-
   const captureManually = useCallback(async () => {
-    if (!cameraReady || lockedRef.current) return;
-    if (busyRef.current) {
-      // A sample is in flight; run the manual capture as soon as it finishes.
-      manualRequestRef.current = true;
-      return;
-    }
+    if (!cameraReady || busyRef.current) return;
+    if (manualRequestRef.current) return;
     const camera = cameraRef.current;
     if (!camera) return;
     busyRef.current = true;
-    lockedRef.current = true;
     clearToast();
     try {
       const full = await camera.takePictureAsync({
@@ -547,11 +345,9 @@ export function PlateScannerModal({
       const ok = await publishCapture(full, null);
       if (!ok) {
         busyRef.current = false;
-        // Restart the sampling loop; the previous chain stopped at the lock.
         setScanRun((value) => value + 1);
       }
     } catch {
-      lockedRef.current = false;
       busyRef.current = false;
       setShowShutter(true);
       showToast("Couldn't take the photo — try again");
@@ -576,10 +372,180 @@ export function PlateScannerModal({
     };
   }, [layout.height, layout.width]);
 
-  const viewfinder = lockedRect ?? guideRect;
+  const viewfinder = lockedRect ?? detectedRect ?? guideRect;
+  const hasDetection = detectedRect !== null || lockedRect !== null;
   const hint = showShutter
     ? "Tap the shutter when the plate is framed"
-    : "Position the plate inside the frame";
+    : hasDetection
+      ? "Plate detected — capturing…"
+      : "Position the plate inside the frame";
+
+  useEffect(() => {
+    if (!visible || !cameraReady || !detector || layout.width === 0 || layout.height === 0) return;
+    let cancelled = false;
+
+    const sample = async () => {
+      if (cancelled || busyRef.current) return;
+      const camera = cameraRef.current;
+      if (!camera) {
+        if (!cancelled) timerRef.current = setTimeout(() => void sample(), 400);
+        return;
+      }
+
+      busyRef.current = true;
+      let snapshotUri: string | null = null;
+      let smallUri: string | null = null;
+      let nextDelay = IDLE_SAMPLE_MS;
+
+      try {
+        const snapshot = await camera.takePictureAsync({
+          quality: 0.8,
+          shutterSound: false,
+          exif: false,
+        });
+        if (cancelled || !snapshot) return;
+        snapshotUri = snapshot.uri;
+
+        const small = await ImageManipulator.manipulateAsync(
+          snapshot.uri,
+          [resizeAction(snapshot.width, snapshot.height, DETECTION_FRAME_SIZE)],
+          { compress: 0.6, format: ImageManipulator.SaveFormat.JPEG },
+        );
+        smallUri = small.uri;
+
+        const wide = await detectPlateFrame(detector, small.uri);
+        if (cancelled) return;
+
+        let best = wide;
+        let hintBox = wide
+          ? denormalizeBox(
+              normalizeBox(wide.box, wide.imageWidth, wide.imageHeight),
+              snapshot.width,
+              snapshot.height,
+            )
+          : lastBoxRef.current
+            ? denormalizeBox(lastBoxRef.current, snapshot.width, snapshot.height)
+            : null;
+        let hintPad = wide ? ZOOM_REGION_PADDING : ZOOM_REGION_PADDING * 2;
+
+        for (let attempt = 0; attempt < 1; attempt += 1) {
+          if (isUsableDetection(best) && best.confidence >= ZOOM_RETRY_CONFIDENCE) break;
+          const region = hintBox
+            ? padRegion(hintBox, hintPad, snapshot.width, snapshot.height)
+            : centerRegion(snapshot.width, snapshot.height, CENTER_CROP_RATIO);
+          const zoomed = await detectPlateInRegion(
+            detector,
+            snapshot.uri,
+            region,
+            snapshot.width,
+            snapshot.height,
+            ZOOM_INPUT_SIZE,
+          ).catch(() => null);
+          if (cancelled) return;
+          if (!zoomed) break;
+          if (!best || zoomed.confidence > best.confidence) best = zoomed;
+
+          const nextHint = denormalizeBox(
+            normalizeBox(zoomed.box, zoomed.imageWidth, zoomed.imageHeight),
+            snapshot.width,
+            snapshot.height,
+          );
+          if (hintBox && normalizedBoxIoU(nextHint, hintBox) > 0.9) break;
+          hintBox = nextHint;
+          hintPad = ZOOM_REGION_PADDING;
+        }
+
+        if (best) {
+          nextDelay = TRACKING_SAMPLE_MS;
+          lastBoxRef.current = normalizeBox(best.box, best.imageWidth, best.imageHeight);
+        }
+
+        const detection = isUsableDetection(best) ? best : null;
+
+        if (!detection) {
+          missRef.current += 1;
+          const previous = hitRef.current;
+          if (previous) {
+            const decayed = previous.count - 1;
+            hitRef.current = decayed > 0 ? { ...previous, count: decayed } : null;
+          }
+          if (missRef.current >= MAX_MISSES) {
+            hitRef.current = null;
+            lastBoxRef.current = null;
+            setDetectedRect(null);
+          }
+          return;
+        }
+
+        missRef.current = 0;
+        nextDelay = TRACKING_SAMPLE_MS;
+        const normalized = normalizeBox(detection.box, detection.imageWidth, detection.imageHeight);
+        lastBoxRef.current = normalized;
+
+        const previous = hitRef.current;
+        const samePlate = previous !== null && normalizedBoxIoU(previous.box, normalized) > HIT_IOU;
+        const count = samePlate ? Math.min(MAX_HITS, previous.count + 1) : 1;
+        hitRef.current = { box: normalized, count };
+
+        // Show the border immediately on the detected plate so the user sees
+        // exactly where the detector is looking.
+        const previewRect = detectionToPreviewRect(detection, layout.width, layout.height);
+        setDetectedRect(padPreviewRect(previewRect, DETECT_PADDING, layout.width, layout.height));
+
+        // Capture automatically when confident enough or on a second hit.
+        const shouldCapture =
+          count >= STABLE_HITS || detection.confidence >= INSTANT_LOCK_CONFIDENCE;
+        if (!shouldCapture) return;
+
+        const full = await camera.takePictureAsync({
+          quality: 0.95,
+          shutterSound: false,
+          exif: false,
+        });
+        if (cancelled || !full) return;
+        await publishCapture(full, detection.confidence);
+      } catch {
+        sampleErrorRef.current += 1;
+        if (sampleErrorRef.current === 3) {
+          showToast("The camera is struggling — you can take the photo manually");
+          setShowShutter(true);
+        }
+      } finally {
+        await removeTemporaryImage(smallUri);
+        await removeTemporaryImage(snapshotUri);
+        busyRef.current = false;
+        if (!cancelled && manualRequestRef.current) {
+          manualRequestRef.current = false;
+          await captureManuallyRef.current();
+          return;
+        }
+        if (!cancelled && !reading) {
+          timerRef.current = setTimeout(() => void sample(), nextDelay);
+        }
+      }
+    };
+
+    timerRef.current = setTimeout(() => void sample(), FIRST_SAMPLE_MS);
+    return () => {
+      cancelled = true;
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [
+    cameraReady,
+    cameraMaxZoom,
+    detector,
+    layout.height,
+    layout.width,
+    publishCapture,
+    scanRun,
+    showToast,
+    visible,
+  ]);
+
+  const bottomPadding = Platform.OS === "android" ? ANDROID_NAV_BAR_PX : 20;
 
   return (
     <Modal
@@ -603,9 +569,12 @@ export function PlateScannerModal({
           facing="back"
           mode="picture"
           enableTorch={torch}
+          zoom={zoom}
           animateShutter={false}
           responsiveOrientationWhenOrientationLocked
-          onCameraReady={() => setCameraReady(true)}
+          onCameraReady={() => {
+            setCameraReady(true);
+          }}
           onMountError={(event) => {
             onError(`Could not start the camera: ${event.message}`);
             onClose();
@@ -617,7 +586,7 @@ export function PlateScannerModal({
         )}
 
         {layout.width > 0 && (
-          <DetectionFrame target={viewfinder} locked={lockedRect !== null} />
+          <DetectionFrame target={viewfinder} active={hasDetection} />
         )}
 
         <View style={styles.topBar}>
@@ -676,10 +645,10 @@ export function PlateScannerModal({
         )}
 
         <Text pointerEvents="none" style={styles.hint}>
-          {reading || confirming ? " " : hint}
+          {reading || capturing ? " " : hint}
         </Text>
 
-        <View style={styles.bottomBar}>
+        <View style={[styles.bottomBar, { paddingBottom: bottomPadding }]}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Choose a photo from the gallery"
@@ -692,8 +661,26 @@ export function PlateScannerModal({
             <Text style={styles.sideLabel}>Gallery</Text>
           </Pressable>
 
+          <View style={styles.zoomControls}>
+            <Pressable
+              accessibilityLabel="Zoom out"
+              onPress={() => setZoom((v) => Math.max(v - ZOOM_STEP, MIN_ZOOM))}
+              style={styles.zoomButton}
+            >
+              <Text style={styles.zoomText}>−</Text>
+            </Pressable>
+            <Text style={styles.zoomValue}>{zoom.toFixed(1)}×</Text>
+            <Pressable
+              accessibilityLabel="Zoom in"
+              onPress={() => setZoom((v) => Math.min(v + ZOOM_STEP, cameraMaxZoom))}
+              style={styles.zoomButton}
+            >
+              <Text style={styles.zoomText}>+</Text>
+            </Pressable>
+          </View>
+
           <View style={styles.shutterSlot}>
-            {showShutter && !reading ? (
+            {showShutter && !reading && !capturing ? (
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Take the plate photo now"
@@ -720,8 +707,8 @@ const styles = StyleSheet.create({
     top: 0,
     left: 0,
     right: 0,
-    paddingTop: Platform.OS === "android" ? 30 : 54,
-    paddingHorizontal: 18,
+    paddingTop: Platform.OS === "android" ? 24 : 44,
+    paddingHorizontal: 16,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -750,7 +737,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 11,
     borderRadius: 22,
-    backgroundColor: "rgba(8,14,16,0.78)",
+    backgroundColor: "rgba(8,14,16,0.8)",
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: "rgba(255,255,255,0.16)",
   },
@@ -788,25 +775,46 @@ const styles = StyleSheet.create({
     position: "absolute",
     left: 0,
     right: 0,
-    bottom: Platform.OS === "android" ? 30 : 46,
-    paddingHorizontal: 34,
+    bottom: 0,
+    paddingHorizontal: 20,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
-  sideAction: { width: 72, alignItems: "center", gap: 5 },
+  sideAction: { width: 72, alignItems: "center", gap: 6 },
   sideIconWrap: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: "center",
     justifyContent: "center",
     backgroundColor: "rgba(10,14,16,0.55)",
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: "rgba(255,255,255,0.2)",
   },
-  sideIcon: { color: "#FFFFFF", fontSize: 17 },
+  sideIcon: { color: "#FFFFFF", fontSize: 18 },
   sideLabel: { color: "rgba(255,255,255,0.6)", fontSize: 10.5, fontWeight: "600", letterSpacing: 0.2 },
+  zoomControls: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "rgba(10,14,16,0.55)",
+    borderRadius: 22,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "rgba(255,255,255,0.2)",
+  },
+  zoomButton: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(255,255,255,0.1)",
+  },
+  zoomText: { color: "#FFFFFF", fontSize: 16, fontWeight: "800" },
+  zoomValue: { color: "rgba(255,255,255,0.9)", fontSize: 13, fontWeight: "700", marginHorizontal: 4 },
   shutterSlot: { width: 76, height: 76, alignItems: "center", justifyContent: "center" },
   shutterRing: {
     width: 72,

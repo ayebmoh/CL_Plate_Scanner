@@ -5,7 +5,6 @@ import {
   Image,
   Platform,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
@@ -18,8 +17,9 @@ import { StatusBar } from "expo-status-bar";
 import { ActionButton } from "./components/ActionButton";
 import { FeedbackSheet, type FeedbackForm } from "./components/FeedbackSheet";
 import { PlateScannerModal } from "./components/PlateScannerModal";
-import { scanPlate, submitPlateFeedback } from "./services/api";
+import { scanPlate, submitPlateFeedback, wakeBackend } from "./services/api";
 import { loadPlateDetector, removeTemporaryImage, type PlateDetectorSession } from "./services/plateDetector";
+import { flushFeedbackOutbox, flushScanOutbox, queueFeedback, queueScan } from "./services/outbox";
 import type {
   CaptureOutcome,
   PlateKind,
@@ -31,19 +31,20 @@ import type {
 const REGION_LABELS: Record<PlateKind, string | null> = {
   tunisia_standard: "Tunisia",
   tunisia_fcr: "Tunisia",
-  qatar: "Qatar",
-  uae: "United Arab Emirates",
   custom: null,
 };
 
 function kindForResult(result: ScanResponse | null): PlateKind {
+  const compact = (result?.plate_number ?? "").replace(/\s+/g, "").toUpperCase();
   const region = (result?.region ?? "").toLowerCase();
-  if (region.includes("tunisia")) return "tunisia_standard";
-  if (region.includes("qatar")) return "qatar";
-  if (region.includes("emirates") || region === "uae") return "uae";
-  // The Tunisian OCR path writes "123T4567" and a strong format match is enough
-  // to confirm it even when the region field was dropped.
-  if (/^\d{1,3}T\d{4}$/i.test((result?.plate_number ?? "").replace(/\s+/g, ""))) {
+
+  if (/^\d{1,3}T\d{1,4}$/.test(compact)) {
+    return "tunisia_standard";
+  }
+  if (/^\d{1,6}N?$/.test(compact) && region.includes("tunisia")) {
+    return "tunisia_fcr";
+  }
+  if (region.includes("tunisia")) {
     return "tunisia_standard";
   }
   return "custom";
@@ -63,10 +64,12 @@ export default function App() {
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
   const [permission, requestPermission] = useCameraPermissions();
+  const [serverWaking, setServerWaking] = useState(false);
+  const [serverReady, setServerReady] = useState(false);
+  const [confirmSuccess, setConfirmSuccess] = useState(false);
 
   const detectorRef = useRef<PlateDetectorSession | null>(null);
   const requestIdRef = useRef(0);
-  const autoOpenedRef = useRef(false);
   /** Temp upload owned by the app; freed when a new photo replaces it. */
   const scannerPhotoRef = useRef<string | null>(null);
 
@@ -89,14 +92,6 @@ export default function App() {
     };
   }, []);
 
-  // Returning users already granted camera access, so open straight into the
-  // live scanner. Detection starts on its own; there is nothing to tap.
-  useEffect(() => {
-    if (autoOpenedRef.current || !detector || !permission?.granted) return;
-    autoOpenedRef.current = true;
-    setScannerVisible(true);
-  }, [detector, permission?.granted]);
-
   useEffect(() => {
     if (!banner) return;
     const timer = setTimeout(() => setBanner(null), 4_000);
@@ -115,7 +110,8 @@ export default function App() {
       return response;
     } catch (cause) {
       if (requestId !== requestIdRef.current) return null;
-      setError(cause instanceof Error ? cause.message : "Could not scan this photo.");
+      await queueScan(selected).catch(() => false);
+      setError(cause instanceof Error ? cause.message : "Could not scan this photo. It is saved and will retry.");
       return null;
     } finally {
       if (requestId === requestIdRef.current) setLoading(false);
@@ -156,8 +152,6 @@ export default function App() {
       const response = await runScan(next.photo);
       if (!response) return { ok: false, reason: "network" };
       if (response.detected && response.plate_number) {
-        // The scanner draws the final reticle from this box and closes itself,
-        // so the border matches the plate the backend actually read.
         const box = response.bounding_box;
         const imageWidth = next.photo.width ?? 0;
         const imageHeight = next.photo.height ?? 0;
@@ -165,7 +159,6 @@ export default function App() {
           box && imageWidth > 0 && imageHeight > 0 ? { box, imageWidth, imageHeight } : null;
         return { ok: true, plate };
       }
-      // The camera stays open. A bad frame is a retry, not a dead-end screen.
       return { ok: false, reason: "unreadable" };
     },
     [runScan],
@@ -193,23 +186,6 @@ export default function App() {
     void runScan(selected);
   }, [releaseScannerPhoto, runScan]);
 
-  const reset = useCallback(() => {
-    requestIdRef.current += 1;
-    releaseScannerPhoto();
-    setPhoto(null);
-    setResult(null);
-    setError(null);
-    setLoading(false);
-    setCapture(null);
-    setBanner(null);
-    setFeedbackError(null);
-  }, [releaseScannerPhoto]);
-
-  const scanAgain = useCallback(() => {
-    reset();
-    void openScanner();
-  }, [openScanner, reset]);
-
   const openFeedback = useCallback(() => {
     setFeedbackError(null);
     setFeedbackVisible(true);
@@ -221,8 +197,8 @@ export default function App() {
   }, [openFeedback]);
 
   const sendFeedback = useCallback(
-    async (form: FeedbackForm, source: "confirmation" | "correction") => {
-      if (!photo || !result) return;
+    async (form: FeedbackForm, source: "confirmation" | "correction"): Promise<boolean> => {
+      if (!photo || !result) return false;
       setFeedbackSaving(true);
       setFeedbackError(null);
       try {
@@ -262,13 +238,29 @@ export default function App() {
               : previous,
           );
         }
+        return true;
       } catch (cause) {
-        setFeedbackError(
-          cause instanceof Error ? cause.message : "Could not submit this correction.",
-        );
-        // A confirmation fails without showing its own form, so reopen the sheet
-        // with the error visible (for example to enter a missing team key).
-        if (source === "confirmation") setFeedbackVisible(true);
+        await queueFeedback(photo, {
+          correctedPlate: form.correctedPlate,
+          plateKind: form.plateKind,
+          detected: result.detected,
+          predictedPlate: result.plate_number,
+          predictedRegion: result.region,
+          predictedModel: result.recognizer,
+          boundingBox: result.bounding_box,
+          customCountry: form.customCountry,
+          customPlateType: form.customPlateType,
+          teamKey: form.teamKey,
+          source,
+          scanId: capture?.scanId,
+          detectorConfidence: capture?.detectorConfidence ?? null,
+          ocrConfidence: result.confidence,
+          scanMs: capture?.elapsedMs ?? null,
+        }).catch(() => false);
+        setFeedbackError("Saved locally. It will retry when the server is awake.");
+        setBanner("Saved locally. Will send automatically when connected.");
+        if (source === "correction") setFeedbackVisible(true);
+        return true;
       } finally {
         setFeedbackSaving(false);
       }
@@ -276,7 +268,7 @@ export default function App() {
     [capture, photo, result],
   );
 
-  const confirmScan = useCallback(() => {
+  const confirmScan = useCallback(async () => {
     const plate = result?.plate_number;
     if (!plate) {
       openFeedback();
@@ -284,15 +276,13 @@ export default function App() {
     }
     const kind = kindForResult(result);
     const region = (result?.region ?? "").trim();
-    // A known country is enough to accept the read. Only a plate with no region
-    // at all needs the sheet, because the feedback row would be unlabeled.
-    if (kind === "custom" && !region) {
-      openFeedback();
-      return;
-    }
-    void sendFeedback(
+    const confirmedPlate = kind === "tunisia_fcr"
+      ? `${plate.replace(/[^0-9]/g, "").slice(0, 6)}N`
+      : plate;
+
+    const ok = await sendFeedback(
       {
-        correctedPlate: plate,
+        correctedPlate: confirmedPlate,
         plateKind: kind,
         customCountry: kind === "custom" ? region : "",
         customPlateType: kind === "custom" ? "Standard" : "",
@@ -300,14 +290,39 @@ export default function App() {
       },
       "confirmation",
     );
-  }, [openFeedback, result, sendFeedback]);
+    if (ok) {
+      setConfirmSuccess(true);
+      // Reset the scanned image so the user starts with a clean slate.
+      releaseScannerPhoto();
+      setPhoto(null);
+      setResult(null);
+      setCapture(null);
+      setError(null);
+      setBanner(null);
+    }
+  }, [openFeedback, result, sendFeedback, releaseScannerPhoto]);
 
   const detectorReady = detector !== null;
   const hasResult = result !== null;
   const readablePlate = result?.detected && result.plate_number ? result.plate_number : null;
 
+  useEffect(() => {
+    let cancelled = false;
+    const flush = async () => {
+      if (cancelled) return;
+      await flushScanOutbox((photo) => scanPlate(photo));
+      await flushFeedbackOutbox((photo, feedback) => submitPlateFeedback(photo, feedback));
+    };
+    void flush();
+    const interval = setInterval(() => void flush(), 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, []);
+
   return (
-    <SafeAreaView style={styles.safe}>
+    <View style={styles.safe}>
       <StatusBar style="dark" />
       <ScrollView
         contentContainerStyle={styles.container}
@@ -329,7 +344,7 @@ export default function App() {
               {loading && (
                 <View style={styles.previewLoading}>
                   <ActivityIndicator color="#FFFFFF" />
-                  <Text style={styles.previewLoadingText}>Reading the plate...</Text>
+                  <Text style={styles.previewLoadingText}>Reading the plate…</Text>
                 </View>
               )}
               {!loading && result?.plate_number ? (
@@ -351,20 +366,47 @@ export default function App() {
           )}
         </View>
 
-        <View style={styles.actions}>
-          <ActionButton
-            title={detectorReady ? "Scan with Camera" : detectorError ? "Camera unavailable" : "Loading detector..."}
-            onPress={openScanner}
-            disabled={!detectorReady || loading}
-            loading={!detectorReady && !detectorError}
-          />
-          <ActionButton
-            title="Choose from Gallery"
-            onPress={choosePhoto}
-            secondary
-            disabled={loading}
-          />
-        </View>
+        {/* Before the server is awake, only the wake button is shown. */}
+        {!serverReady && (
+          <View style={styles.actions}>
+            <ActionButton
+              title={serverWaking ? "Waking server…" : "Wake server"}
+              onPress={() => {
+                setServerWaking(true);
+                setBanner("Waking the server — this can take up to two minutes on the first request…");
+                wakeBackend()
+                  .then(() => {
+                    setServerReady(true);
+                    setBanner("Server is ready. You can scan now.");
+                  })
+                  .catch((cause) => {
+                    setError(cause instanceof Error ? cause.message : "Could not wake the server.");
+                  })
+                  .finally(() => setServerWaking(false));
+              }}
+              loading={serverWaking}
+              disabled={serverWaking || loading}
+            />
+          </View>
+        )}
+
+        {/* Once the server is awake, show the scan actions stacked vertically. */}
+        {serverReady && (
+          <View style={styles.actions}>
+            <ActionButton
+              title="Scan with Camera"
+              onPress={openScanner}
+              disabled={!detectorReady || loading}
+              loading={!detectorReady && !detectorError}
+            />
+            <ActionButton
+              title="Choose from Gallery"
+              onPress={choosePhoto}
+              secondary
+              disabled={loading}
+            />
+          </View>
+        )}
 
         {detectorError && (
           <View style={styles.errorBox}>
@@ -450,13 +492,20 @@ export default function App() {
           </View>
         )}
 
-        {(hasResult || error) && !loading && (
-          <Pressable
-            onPress={scanAgain}
-            style={({ pressed }) => [styles.ghostButton, pressed && styles.ghostPressed]}
-          >
-            <Text style={styles.ghostText}>Scan another car</Text>
-          </Pressable>
+        {confirmSuccess && (
+          <View style={styles.successPopup}>
+            <View style={styles.successCard}>
+              <Text style={styles.successIcon}>✔</Text>
+              <Text style={styles.successTitle}>Scan confirmed</Text>
+              <Text style={styles.successText}>
+                Thank you — this plate has been saved for review.
+              </Text>
+              <ActionButton
+                title="OK"
+                onPress={() => setConfirmSuccess(false)}
+              />
+            </View>
+          </View>
         )}
 
         <Text style={styles.footnote}>
@@ -490,7 +539,7 @@ export default function App() {
         }}
         onSubmit={(form) => void sendFeedback(form, "correction")}
       />
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -501,13 +550,13 @@ const styles = StyleSheet.create({
     width: "100%",
     maxWidth: 560,
     alignSelf: "center",
-    padding: 22,
-    paddingTop: Platform.OS === "android" ? 28 : 12,
-    gap: 16,
+    padding: 20,
+    paddingTop: Platform.OS === "android" ? 24 : 12,
+    gap: 14,
   },
   header: { gap: 6, marginBottom: 2 },
   kicker: { color: "#0D6570", fontSize: 11, fontWeight: "800", letterSpacing: 1.6 },
-  title: { color: "#102A30", fontSize: 29, fontWeight: "800", letterSpacing: -0.6 },
+  title: { color: "#102A30", fontSize: 28, fontWeight: "800", letterSpacing: -0.6 },
   subtitle: { color: "#61757A", fontSize: 14, lineHeight: 21 },
   heroCard: {
     backgroundColor: "#FFFFFF",
@@ -515,17 +564,17 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: "#E0E8EA",
     overflow: "hidden",
-    minHeight: 230,
+    minHeight: 260,
     justifyContent: "center",
   },
-  preview: { width: "100%", height: 250, backgroundColor: "#E8EFF0" },
+  preview: { width: "100%", height: 260, backgroundColor: "#E8EFF0" },
   previewLoading: {
     position: "absolute",
     top: 0,
     left: 0,
     right: 0,
     bottom: 0,
-    backgroundColor: "rgba(6,32,38,0.55)",
+    backgroundColor: "rgba(6,32,38,0.5)",
     alignItems: "center",
     justifyContent: "center",
     gap: 10,
@@ -546,19 +595,23 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     letterSpacing: 1.4,
   },
-  emptyPreview: { minHeight: 230, alignItems: "center", justifyContent: "center", padding: 26, gap: 8 },
+  emptyPreview: { minHeight: 260, alignItems: "center", justifyContent: "center", padding: 26, gap: 8 },
   cameraGlyphWrap: {
-    width: 54,
-    height: 54,
+    width: 56,
+    height: 56,
     borderRadius: 18,
     backgroundColor: "#E5F4F2",
     alignItems: "center",
     justifyContent: "center",
   },
-  cameraGlyph: { fontSize: 26, color: "#0D6570" },
+  cameraGlyph: { fontSize: 28, color: "#0D6570" },
   emptyTitle: { color: "#244047", fontWeight: "800", fontSize: 16 },
   emptyText: { color: "#75888C", fontSize: 13, textAlign: "center", lineHeight: 20 },
-  actions: { gap: 10 },
+  actions: {
+    flexDirection: "column",
+    gap: 10,
+    marginBottom: 4,
+  },
   banner: {
     backgroundColor: "#E7F7EF",
     borderColor: "#BFE8D4",
@@ -580,7 +633,7 @@ const styles = StyleSheet.create({
   sectionLabel: { color: "#0D6570", fontSize: 11, fontWeight: "800", letterSpacing: 1.4 },
   plateNumber: {
     color: "#102A30",
-    fontSize: 28,
+    fontSize: 30,
     fontWeight: "800",
     letterSpacing: 1.6,
     textAlign: "center",
@@ -593,11 +646,8 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
   },
   metaChipText: { color: "#5C7378", fontSize: 11, fontWeight: "700" },
-  crop: { width: "100%", height: 88, backgroundColor: "#F4F7F8", borderRadius: 10 },
+  crop: { width: "100%", height: 92, backgroundColor: "#F4F7F8", borderRadius: 10 },
   resultActions: { alignSelf: "stretch", gap: 8, marginTop: 4 },
-  ghostButton: { minHeight: 44, alignItems: "center", justifyContent: "center" },
-  ghostPressed: { opacity: 0.6 },
-  ghostText: { color: "#61757A", fontSize: 14, fontWeight: "700" },
   errorBox: {
     backgroundColor: "#FFF0EF",
     borderColor: "#F4C7C3",
@@ -608,5 +658,32 @@ const styles = StyleSheet.create({
   },
   errorTitle: { color: "#962E26", fontWeight: "700" },
   errorText: { color: "#7A3C37", lineHeight: 20 },
+  successPopup: {
+    position: "absolute",
+    inset: 0,
+    backgroundColor: "rgba(16,42,48,0.45)",
+    alignItems: "center",
+    justifyContent: "center",
+    zIndex: 100,
+  },
+  successCard: {
+    backgroundColor: "#FFFFFF",
+    borderRadius: 20,
+    padding: 26,
+    alignItems: "center",
+    gap: 14,
+    width: "88%",
+    maxWidth: 340,
+    elevation: 8,
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.16,
+    shadowRadius: 16,
+    borderWidth: 1,
+    borderColor: "#E0E8EA",
+  },
+  successIcon: { fontSize: 48, color: "#126B4B" },
+  successTitle: { color: "#102A30", fontSize: 20, fontWeight: "800", textAlign: "center" },
+  successText: { color: "#61757A", fontSize: 14, textAlign: "center", lineHeight: 21 },
   footnote: { color: "#859498", textAlign: "center", fontSize: 12, marginTop: 2 },
 });

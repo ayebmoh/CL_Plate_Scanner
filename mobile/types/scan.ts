@@ -21,7 +21,7 @@ export type SelectedPhoto = {
   height?: number;
 };
 
-export type PlateKind = "tunisia_standard" | "tunisia_fcr" | "qatar" | "uae" | "custom";
+export type PlateKind = "tunisia_standard" | "tunisia_fcr" | "custom";
 
 /** Metadata captured by the live scanner and attached to the scan + feedback. */
 export type ScanCapture = {

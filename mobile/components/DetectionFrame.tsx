@@ -6,38 +6,36 @@ import type { Rect } from "../services/plateDetector";
 type Props = {
   /**
    * Clear (unshadowed) window in preview pixels. While searching this is the
-   * fixed guide; once the backend confirms a plate it is that plate's box.
+   * fixed guide; once a plate is detected it is the detected plate box.
    */
   target: Rect;
-  /** True only after the backend confirmed the plate and its exact box. */
-  locked: boolean;
+  /** True once the detection is stable enough to draw the border. */
+  active: boolean;
 };
 
-const SHADOW_COLOR = "rgba(3,7,9,0.6)";
-// Neutral on purpose: the reticle never changes hue, so a plate is never
-// signalled with a colour that could be read as a different state.
-const GUIDE_COLOR = "rgba(128,128,128,0.82)"; // Changed to gray
-const LOCKED_COLOR = "rgba(128,128,128,0.98)"; // Changed to gray
-const ANIMATION_MS = 200;
-const CORNER_THICKNESS = 6; // Thicker border
+const SHADOW_COLOR = "rgba(3,7,9,0.58)";
+const GUIDE_COLOR = "rgba(255,255,255,0.88)";
+const ACTIVE_COLOR = "rgba(255,255,255,0.98)";
+const ANIMATION_MS = 180;
+const CORNER_THICKNESS = 4;
 
 /**
  * QR-scanner style viewfinder: the camera is dimmed everywhere except a clear
  * window, and only the four corners of that window are drawn. While searching,
- * the window stays fixed as a guide. The window only moves onto a plate after
- * the backend returned the exact plate box, which is the only time a detection
- * is drawn — so the reticle can never sit on the wrong part of the frame.
+ * the window stays fixed as a guide. As soon as the local detector finds a
+ * plate, the clear window glides onto the detection box so the user sees the
+ * border exactly where the plate was detected.
  *
  * There is deliberately no sweep, pulse, counter or label here. Position, size
  * and opacity are all JS-driven on the same nodes; never mix a
  * `useNativeDriver: true` animation onto these values.
  */
-export function DetectionFrame({ target, locked }: Props) {
+export function DetectionFrame({ target, active }: Props) {
   const x = useRef(new Animated.Value(target.x)).current;
   const y = useRef(new Animated.Value(target.y)).current;
   const width = useRef(new Animated.Value(target.width)).current;
   const height = useRef(new Animated.Value(target.height)).current;
-  const tint = useRef(new Animated.Value(locked ? 1 : 0)).current;
+  const tint = useRef(new Animated.Value(active ? 1 : 0)).current;
 
   useEffect(() => {
     const animation = Animated.parallel([
@@ -72,18 +70,18 @@ export function DetectionFrame({ target, locked }: Props) {
 
   useEffect(() => {
     Animated.timing(tint, {
-      toValue: locked ? 1 : 0,
-      duration: 160,
+      toValue: active ? 1 : 0,
+      duration: 140,
       useNativeDriver: false,
     }).start();
-  }, [locked, tint]);
+  }, [active, tint]);
 
   const cornerSize = Math.max(
     12,
     Math.min(34, Math.round(Math.min(target.width, target.height) * 0.55)),
   );
-  const cornerColor = locked ? LOCKED_COLOR : GUIDE_COLOR;
-  const fillOpacity = tint.interpolate({ inputRange: [0, 1], outputRange: [0, 0.0] }); // Changed to 0.0 to make it transparent
+  const cornerColor = active ? ACTIVE_COLOR : GUIDE_COLOR;
+  const fillOpacity = tint.interpolate({ inputRange: [0, 1], outputRange: [0, 0.06] });
 
   return (
     <>

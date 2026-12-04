@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: license-plate-scanner-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: ./
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: FEEDBACK_API_KEY
+        generateValue: true
+      - key: PLATE_FEEDBACK_DB
+        value: /data/plate_feedback.sqlite3
+      - key: TUNISIAN_ACCEPT_CONFIDENCE
+        value: "0.60"
+      - key: TUNISIAN_LAYOUT_ENABLED
+        value: "true"
+      - key: TUNISIAN_TTA_ENABLED
+        value: "true"
+      - key: TUNISIAN_RECOVERY_ENABLED
+        value: "true"
+    disk:
+      name: plate-data
+      mountPath: /data
+      sizeGB: 5

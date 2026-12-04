@@ -8,9 +8,11 @@ import type { PlateKind, ScanResponse, SelectedPhoto } from "../types/scan";
 
 const CONFIGURED_API_URL = process.env.EXPO_PUBLIC_API_URL?.trim();
 const API_URL = CONFIGURED_API_URL?.replace(/\/$/, "") ?? "";
-const HEALTH_TIMEOUT_MS = 5_000;
+const HEALTH_TIMEOUT_MS = 20_000;
 const HEALTH_CACHE_MS = 30_000;
-const SCAN_TIMEOUT_MS = 20_000;
+// Render free tier spins down after inactivity and can take 90+ seconds to wake.
+// Give the backend a generous window so a cold start never looks like a failure.
+const SCAN_TIMEOUT_MS = 120_000;
 
 let healthVerifiedAt = 0;
 
@@ -45,7 +47,10 @@ export async function scanPlate(photo: SelectedPhoto): Promise<ScanResponse> {
 
   const controller = new AbortController();
   let timeout: ReturnType<typeof setTimeout> | undefined;
-  const timedOut = new Error(`Backend health responded at ${API_URL}, but the scan upload or processing did not finish within 20 seconds. Check the backend console for the request-start log.`);
+  const timedOut = new Error(
+    `The backend accepted the image but did not finish reading the plate within two minutes. ` +
+      `This usually happens on the first request after the server has been idle (cold start). Try again.`,
+  );
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeout = setTimeout(() => {
       reject(timedOut);
@@ -149,4 +154,9 @@ export async function submitPlateFeedback(
     throw new Error((body as { detail?: string }).detail ?? `Feedback upload failed (${response.status}).`);
   }
   return body as FeedbackReceipt;
+}
+
+export async function wakeBackend(): Promise<void> {
+  healthVerifiedAt = 0;
+  await checkBackendHealth();
 }

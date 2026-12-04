@@ -7,14 +7,12 @@ import {
   Modal,
   Platform,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from "react-native";
-import type { TextInputInstance } from "react-native";
 
 import type { PlateKind, ScanResponse, SelectedPhoto } from "../types/scan";
 
@@ -40,17 +38,24 @@ type Props = {
 const KINDS: { id: PlateKind; label: string }[] = [
   { id: "tunisia_standard", label: "Tunisia · T" },
   { id: "tunisia_fcr", label: "Tunisia · FCR" },
-  { id: "qatar", label: "Qatar" },
-  { id: "uae", label: "UAE" },
-  { id: "custom", label: "Other" },
+  { id: "custom", label: "Other country" },
+];
+
+const COUNTRIES = [
+  "Tunisia",
+  "Algeria",
+  "Morocco",
+  "Qatar",
+  "United Arab Emirates",
+  "Germany",
+  "France",
+  "Italy",
 ];
 
 const HINTS: Record<PlateKind, string> = {
   tunisia_standard: "1–3 digits, the fixed T, then 1–4 digits.",
-  tunisia_fcr: "The six-digit serial, then the fixed N.",
-  qatar: "Type the plate exactly as printed.",
-  uae: "Type the plate exactly as printed.",
-  custom: "Type the plate exactly as printed, and set the country and type.",
+  tunisia_fcr: "Enter 1–6 digits, followed by the fixed N.",
+  custom: "Type the plate exactly as printed. Choose or enter the country.",
 };
 
 type PlateFields = { left: string; right: string; serial: string; freeText: string };
@@ -84,7 +89,7 @@ function fieldsFor(kind: PlateKind, raw: string): PlateFields {
     return { left: digits.slice(0, 3), right: digits.slice(3, 7), serial: "", freeText: "" };
   }
   if (kind === "tunisia_fcr") {
-    const match = compact.match(/^(\d{1,6})N*$/);
+    const match = compact.match(/^([0-9]{1,6})N*$/);
     return {
       left: "",
       right: "",
@@ -105,7 +110,7 @@ export function FeedbackSheet({
   onClose,
   onSubmit,
 }: Props) {
-  const primaryInputRef = useRef<TextInputInstance>(null);
+  const primaryInputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
   const [kind, setKind] = useState<PlateKind>(initialKind);
   const [left, setLeft] = useState("");
   const [right, setRight] = useState("");
@@ -126,7 +131,7 @@ export function FeedbackSheet({
     setSerial(fields.serial);
     setFreeText(fields.freeText);
     setCountry(initialKind === "custom" ? (result?.region ?? "") : "");
-    setPlateType("");
+    setPlateType(initialKind === "custom" ? "Standard" : "");
     setAdvanced(false);
     setLocalError(null);
   }, [initialKind, result, visible]);
@@ -176,7 +181,7 @@ export function FeedbackSheet({
       if (kind === "tunisia_standard") {
         setLocalError("Enter the digits before and after the T.");
       } else if (kind === "tunisia_fcr") {
-        setLocalError("Enter the six-digit serial number.");
+        setLocalError("Enter 1–6 digits for the FCR serial.");
       } else {
         setLocalError("Type the plate text before saving.");
       }
@@ -187,8 +192,8 @@ export function FeedbackSheet({
       setLocalError("Enter at least one digit on each side of the T.");
       return;
     }
-    if (kind === "tunisia_fcr" && serial.length !== 6) {
-      setLocalError("An FCR serial has exactly six digits before the N.");
+    if (kind === "tunisia_fcr" && serial.length > 6) {
+      setLocalError("The FCR serial can contain at most six digits.");
       return;
     }
     if (kind === "custom" && (!country.trim() || !plateType.trim())) {
@@ -213,7 +218,7 @@ export function FeedbackSheet({
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <SafeAreaView style={styles.safe}>
+      <View style={styles.safe}>
         <KeyboardAvoidingView
           style={styles.flex}
           behavior={Platform.OS === "ios" ? "padding" : "height"}
@@ -349,21 +354,39 @@ export function FeedbackSheet({
             </View>
 
             {kind === "custom" && (
-              <View style={styles.row}>
+              <View style={styles.customBlock}>
+                <Text style={styles.subLabel}>COUNTRY</Text>
+                <View style={styles.chips}>
+                  {COUNTRIES.map((option) => {
+                    const selected = country === option;
+                    return (
+                      <Pressable
+                        key={option}
+                        onPress={() => setCountry(option)}
+                        style={[styles.chip, selected && styles.chipSelected]}
+                      >
+                        <Text style={[styles.chipText, selected && styles.chipTextSelected]}>
+                          {option}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
                 <TextInput
                   value={country}
                   onChangeText={setCountry}
-                  placeholder="Country"
+                  placeholder="Or enter another country"
                   placeholderTextColor="#93A3A6"
                   autoCapitalize="words"
-                  style={[styles.input, styles.rowInput]}
+                  style={styles.input}
                 />
+                <Text style={styles.subLabel}>PLATE FORMAT</Text>
                 <TextInput
                   value={plateType}
                   onChangeText={setPlateType}
-                  placeholder="Type / format"
+                  placeholder="e.g. Standard, European, Temporary"
                   placeholderTextColor="#93A3A6"
-                  style={[styles.input, styles.rowInput]}
+                  style={styles.input}
                 />
               </View>
             )}
@@ -419,7 +442,7 @@ export function FeedbackSheet({
             </Text>
           </ScrollView>
         </KeyboardAvoidingView>
-      </SafeAreaView>
+      </View>
     </Modal>
   );
 }
@@ -543,4 +566,6 @@ const styles = StyleSheet.create({
   pressed: { opacity: 0.7 },
   error: { color: "#962E26", fontSize: 13, lineHeight: 19 },
   note: { color: "#859498", fontSize: 12, lineHeight: 18, textAlign: "center", marginTop: 2 },
+  customBlock: { gap: 8, marginTop: 12 },
+  subLabel: { color: "#61757A", fontSize: 12, fontWeight: "700", marginTop: 8 },
 });
