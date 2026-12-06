@@ -7,6 +7,11 @@ import * as ort from "onnxruntime-react-native";
 const INPUT_SIZE = 384;
 const MAX_FRAME_SIZE = 640;
 const MIN_DETECTION_CONFIDENCE = 0.2;
+// License plates are wide rectangles. Filter out square signs, tall posters,
+// and other non-plate detections by rejecting anything outside a plate-like
+// aspect ratio (width / height between 2.0 and 8.0).
+const MIN_PLATE_ASPECT_RATIO = 2.0;
+const MAX_PLATE_ASPECT_RATIO = 8.0;
 const MODEL_ASSET = require("../assets/plate-detector-yolo-v9-t-384.onnx");
 
 export type PlateBox = { x1: number; y1: number; x2: number; y2: number };
@@ -110,6 +115,12 @@ export async function detectPlateFrame(
       y2: Math.min(decoded.height, (values[offset + 4] - padY) / scale),
     };
     if (box.x2 <= box.x1 || box.y2 <= box.y1) continue;
+    // Only accept plate-shaped detections: wide rectangles, not squares or
+    // tall objects like street signs or posters.
+    const boxWidth = box.x2 - box.x1;
+    const boxHeight = box.y2 - box.y1;
+    const aspectRatio = boxWidth / boxHeight;
+    if (aspectRatio < MIN_PLATE_ASPECT_RATIO || aspectRatio > MAX_PLATE_ASPECT_RATIO) continue;
     if (!best || confidence > best.confidence) {
       best = { confidence, box, imageWidth: decoded.width, imageHeight: decoded.height };
     }

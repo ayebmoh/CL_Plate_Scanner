@@ -32,8 +32,6 @@ const FIRST_SAMPLE_MS = 120;
 const IDLE_SAMPLE_MS = 320;
 const TRACKING_SAMPLE_MS = 140;
 const DETECTION_THRESHOLD = 0.35;
-// A confident single detection captures immediately; weaker detections need two
-// matching frames so a stray box never triggers the shutter.
 const INSTANT_LOCK_CONFIDENCE = 0.82;
 const MIN_PLATE_SIZE_RATIO = 0.025;
 const STABLE_HITS = 2;
@@ -46,7 +44,6 @@ const ZOOM_REGION_PADDING = 0.55;
 const ZOOM_INPUT_SIZE = 384;
 const CENTER_CROP_RATIO = 0.66;
 const UPLOAD_LONG_EDGE = 1_920;
-// If no plate is confirmed by then, the manual shutter appears.
 const MANUAL_FALLBACK_MS = 5_000;
 const GUIDE_WIDTH_RATIO = 0.86;
 const GUIDE_ASPECT = 4.2;
@@ -55,11 +52,10 @@ const CONFIRM_HOLD_MS = 250;
 const TOAST_MS = 3_000;
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 3;
-const ZOOM_STEP = 0.5;
-// Extra bottom padding so Android's navigation buttons never hide the shutter.
+const ZOOM_DAMPENING = 0.45;
+const ZOOM_STEP = 0.05;
 const ANDROID_NAV_BAR_PX = 60;
 
-/** Box in 0..1 coordinates, so hits survive changes of capture resolution. */
 function normalizeBox(box: PlateBox, width: number, height: number): PlateBox {
   return {
     x1: box.x1 / width,
@@ -106,6 +102,8 @@ function isUsableDetection(detection: PlateDetection | null): detection is Plate
   if (!detection) return false;
   const width = Math.abs(detection.box.x2 - detection.box.x1);
   const height = Math.abs(detection.box.y2 - detection.box.y1);
+  const aspectRatio = width / height;
+  if (aspectRatio < 2.0 || aspectRatio > 8.0) return false;
   return (
     detection.confidence >= DETECTION_THRESHOLD &&
     Math.max(width, height) / detection.imageWidth >= MIN_PLATE_SIZE_RATIO
@@ -140,14 +138,14 @@ export function PlateScannerModal({
   const [zoom, setZoom] = useState(MIN_ZOOM);
   const [torch, setTorch] = useState(false);
 
-  // The border the user sees right after the local detector finds a plate.
+  const initialDistanceRef = useRef(0);
+  const initialZoomRef = useRef(MIN_ZOOM);
+
   const [detectedRect, setDetectedRect] = useState<Rect | null>(null);
-  // The final reticle drawn while the backend reads the captured photo.
   const [lockedRect, setLockedRect] = useState<Rect | null>(null);
   const [frozenUri, setFrozenUri] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [reading, setReading] = useState(false);
-  const [showShutter, setShowShutter] = useState(false);
   const [scanRun, setScanRun] = useState(0);
   const [toast, setToast] = useState<{ text: string; manual: boolean } | null>(null);
 
@@ -198,7 +196,6 @@ export function PlateScannerModal({
     setFrozenUri(null);
     setCapturing(false);
     setReading(false);
-    setShowShutter(true);
   }, []);
 
   const resetScanner = useCallback(() => {
@@ -217,7 +214,6 @@ export function PlateScannerModal({
     setReading(false);
     setTorch(false);
     setZoom(MIN_ZOOM);
-    setShowShutter(false);
     clearToast();
   }, [clearToast]);
 
@@ -246,6 +242,46 @@ export function PlateScannerModal({
     },
     [],
   );
+
+  const handleTouchStart = useCallback(
+    (event: any) => {
+      const touches = event.nativeEvent.touches;
+      if (touches.length === 2) {
+        const t1 = touches[0];
+        const t2 = touches[1];
+        const dx = t2.pageX - t1.pageX;
+        const dy = t2.pageY - t1.pageY;
+        initialDistanceRef.current = Math.hypot(dx, dy);
+        initialZoomRef.current = zoom;
+      }
+    },
+    [zoom],
+  );
+
+  const handleTouchMove = useCallback(
+    (event: any) => {
+      const touches = event.nativeEvent.touches;
+      if (touches.length === 2 && initialDistanceRef.current > 0) {
+        const t1 = touches[0];
+        const t2 = touches[1];
+        const dx = t2.pageX - t1.pageX;
+        const dy = t2.pageY - t1.pageY;
+        const distance = Math.hypot(dx, dy);
+        const scale = distance / initialDistanceRef.current;
+        const rawZoom = initialZoomRef.current * scale;
+        const dampenedZoom = initialZoomRef.current + (rawZoom - initialZoomRef.current) * ZOOM_DAMPENING;
+        const newZoom = Math.min(Math.max(dampenedZoom, MIN_ZOOM), cameraMaxZoom);
+        if (Math.abs(newZoom - zoom) >= ZOOM_STEP) {
+          setZoom(newZoom);
+        }
+      }
+    },
+    [cameraMaxZoom, zoom],
+  );
+
+  const handleTouchEnd = useCallback(() => {
+    initialDistanceRef.current = 0;
+  }, []);
 
   const publishCapture = useCallback(
     async (shot: CameraCapturedPicture, detectorConfidence: number | null): Promise<boolean> => {
@@ -276,8 +312,6 @@ export function PlateScannerModal({
         });
         handedOff = true;
         if (outcome.ok) {
-          // Draw the final reticle from the backend's own box so the border
-          // lands exactly on the plate the server actually read.
           const confirmed = outcome.plate;
           if (confirmed && layout.width > 0 && layout.height > 0) {
             const rect = detectionToPreviewRect(
@@ -349,7 +383,6 @@ export function PlateScannerModal({
       }
     } catch {
       busyRef.current = false;
-      setShowShutter(true);
       showToast("Couldn't take the photo — try again");
     }
   }, [cameraReady, clearToast, publishCapture, showToast]);
@@ -374,11 +407,7 @@ export function PlateScannerModal({
 
   const viewfinder = lockedRect ?? detectedRect ?? guideRect;
   const hasDetection = detectedRect !== null || lockedRect !== null;
-  const hint = showShutter
-    ? "Tap the shutter when the plate is framed"
-    : hasDetection
-      ? "Plate detected — capturing…"
-      : "Position the plate inside the frame";
+  const hint = hasDetection ? "Plate detected — capturing…" : "Position the plate inside the frame";
 
   useEffect(() => {
     if (!visible || !cameraReady || !detector || layout.width === 0 || layout.height === 0) return;
@@ -487,12 +516,9 @@ export function PlateScannerModal({
         const count = samePlate ? Math.min(MAX_HITS, previous.count + 1) : 1;
         hitRef.current = { box: normalized, count };
 
-        // Show the border immediately on the detected plate so the user sees
-        // exactly where the detector is looking.
         const previewRect = detectionToPreviewRect(detection, layout.width, layout.height);
         setDetectedRect(padPreviewRect(previewRect, DETECT_PADDING, layout.width, layout.height));
 
-        // Capture automatically when confident enough or on a second hit.
         const shouldCapture =
           count >= STABLE_HITS || detection.confidence >= INSTANT_LOCK_CONFIDENCE;
         if (!shouldCapture) return;
@@ -508,7 +534,6 @@ export function PlateScannerModal({
         sampleErrorRef.current += 1;
         if (sampleErrorRef.current === 3) {
           showToast("The camera is struggling — you can take the photo manually");
-          setShowShutter(true);
         }
       } finally {
         await removeTemporaryImage(smallUri);
@@ -535,7 +560,6 @@ export function PlateScannerModal({
     };
   }, [
     cameraReady,
-    cameraMaxZoom,
     detector,
     layout.height,
     layout.width,
@@ -545,7 +569,7 @@ export function PlateScannerModal({
     visible,
   ]);
 
-  const bottomPadding = Platform.OS === "android" ? ANDROID_NAV_BAR_PX : 20;
+  const bottomPadding = Platform.OS === "android" ? ANDROID_NAV_BAR_PX : 24;
 
   return (
     <Modal
@@ -569,12 +593,15 @@ export function PlateScannerModal({
           facing="back"
           mode="picture"
           enableTorch={torch}
-          zoom={zoom}
           animateShutter={false}
           responsiveOrientationWhenOrientationLocked
+          zoom={zoom > MIN_ZOOM ? zoom : undefined}
           onCameraReady={() => {
             setCameraReady(true);
           }}
+          onTouchStart={handleTouchStart}
+          onTouchMove={handleTouchMove}
+          onTouchEnd={handleTouchEnd}
           onMountError={(event) => {
             onError(`Could not start the camera: ${event.message}`);
             onClose();
@@ -585,17 +612,17 @@ export function PlateScannerModal({
           <Image source={{ uri: frozenUri }} style={StyleSheet.absoluteFill} resizeMode="cover" />
         )}
 
-        {layout.width > 0 && (
-          <DetectionFrame target={viewfinder} active={hasDetection} />
+        {layout.width > 0 && hasDetection && (
+          <DetectionFrame target={viewfinder} active={true} />
         )}
 
         <View style={styles.topBar}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Close scanner"
-            hitSlop={8}
+            hitSlop={12}
             onPress={onClose}
-            style={({ pressed }) => [styles.iconButton, pressed && styles.pressed]}
+            style={styles.iconButton}
           >
             <Text style={styles.closeIcon}>✕</Text>
           </Pressable>
@@ -606,15 +633,11 @@ export function PlateScannerModal({
             accessibilityRole="button"
             accessibilityLabel={torch ? "Turn flashlight off" : "Turn flashlight on"}
             accessibilityState={{ selected: torch }}
-            hitSlop={8}
+            hitSlop={12}
             onPress={() => setTorch((value) => !value)}
-            style={({ pressed }) => [
-              styles.iconButton,
-              torch && styles.iconButtonActive,
-              pressed && styles.pressed,
-            ]}
+            style={[styles.iconButton, torch && styles.iconButtonActive]}
           >
-            <Text style={[styles.torchIcon, torch && styles.torchIconActive]}>☀</Text>
+            <Text style={[styles.flashIcon, torch && styles.flashIconActive]}>⚡</Text>
           </Pressable>
         </View>
 
@@ -634,9 +657,9 @@ export function PlateScannerModal({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="Enter the plate manually"
-                hitSlop={8}
+                hitSlop={12}
                 onPress={onEnterPlate}
-                style={({ pressed }) => pressed && styles.pressed}
+                style={({ pressed }) => ({ opacity: pressed ? 0.7 : 1 })}
               >
                 <Text style={styles.toastAction}>Enter plate</Text>
               </Pressable>
@@ -645,7 +668,7 @@ export function PlateScannerModal({
         )}
 
         <Text pointerEvents="none" style={styles.hint}>
-          {reading || capturing ? " " : hint}
+          {capturing ? " " : hint}
         </Text>
 
         <View style={[styles.bottomBar, { paddingBottom: bottomPadding }]}>
@@ -653,43 +676,23 @@ export function PlateScannerModal({
             accessibilityRole="button"
             accessibilityLabel="Choose a photo from the gallery"
             onPress={onOpenGallery}
-            style={({ pressed }) => [styles.sideAction, pressed && styles.pressed]}
+            style={styles.sideAction}
           >
             <View style={styles.sideIconWrap}>
-              <Text style={styles.sideIcon}>▤</Text>
+              <Text style={styles.sideIcon}>📷</Text>
             </View>
             <Text style={styles.sideLabel}>Gallery</Text>
           </Pressable>
 
-          <View style={styles.zoomControls}>
-            <Pressable
-              accessibilityLabel="Zoom out"
-              onPress={() => setZoom((v) => Math.max(v - ZOOM_STEP, MIN_ZOOM))}
-              style={styles.zoomButton}
-            >
-              <Text style={styles.zoomText}>−</Text>
-            </Pressable>
-            <Text style={styles.zoomValue}>{zoom.toFixed(1)}×</Text>
-            <Pressable
-              accessibilityLabel="Zoom in"
-              onPress={() => setZoom((v) => Math.min(v + ZOOM_STEP, cameraMaxZoom))}
-              style={styles.zoomButton}
-            >
-              <Text style={styles.zoomText}>+</Text>
-            </Pressable>
-          </View>
-
           <View style={styles.shutterSlot}>
-            {showShutter && !reading && !capturing ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Take the plate photo now"
-                onPress={() => void captureManually()}
-                style={({ pressed }) => [styles.shutterRing, pressed && styles.shutterPressed]}
-              >
-                <View style={styles.shutterCore} />
-              </Pressable>
-            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Take the plate photo now"
+              onPress={() => void captureManually()}
+              style={({ pressed }) => [styles.shutterRing, pressed && styles.shutterPressed]}
+            >
+              <View style={styles.shutterCore} />
+            </Pressable>
           </View>
 
           <View style={styles.sideAction} />
@@ -700,35 +703,34 @@ export function PlateScannerModal({
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: "#05090A" },
-  pressed: { opacity: 0.6 },
+  root: { flex: 1, backgroundColor: "#000000" },
   topBar: {
     position: "absolute",
     top: 0,
     left: 0,
     right: 0,
     paddingTop: Platform.OS === "android" ? 24 : 44,
-    paddingHorizontal: 16,
+    paddingHorizontal: 18,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
   },
   titleWrap: { position: "absolute", left: 0, right: 0, bottom: 2, alignItems: "center" },
-  title: { color: "rgba(255,255,255,0.92)", fontSize: 14, fontWeight: "600", letterSpacing: 0.3 },
+  title: { color: "#FFFFFF", fontSize: 15, fontWeight: "600", letterSpacing: 0.2 },
   iconButton: {
-    width: 42,
-    height: 42,
-    borderRadius: 21,
+    width: 44,
+    height: 44,
+    borderRadius: 22,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "rgba(10,14,16,0.55)",
+    backgroundColor: "rgba(255,255,255,0.12)",
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: "rgba(255,255,255,0.22)",
+    borderColor: "rgba(255,255,255,0.25)",
   },
-  iconButtonActive: { backgroundColor: "rgba(110,243,192,0.92)", borderColor: "rgba(110,243,192,0.92)" },
-  closeIcon: { color: "#FFFFFF", fontSize: 17, fontWeight: "500", marginTop: -1 },
-  torchIcon: { color: "#FFFFFF", fontSize: 17 },
-  torchIconActive: { color: "#06241C" },
+  iconButtonActive: { backgroundColor: "rgba(255,215,0,0.95)", borderColor: "rgba(255,215,0,0.95)" },
+  closeIcon: { color: "#FFFFFF", fontSize: 18, fontWeight: "600" },
+  flashIcon: { color: "#FFFFFF", fontSize: 18 },
+  flashIconActive: { color: "#000000", fontSize: 18 },
   readingWrap: { position: "absolute", left: 0, right: 0, top: "48%", alignItems: "center" },
   readingCard: {
     flexDirection: "row",
@@ -737,16 +739,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 11,
     borderRadius: 22,
-    backgroundColor: "rgba(8,14,16,0.8)",
+    backgroundColor: "rgba(0,0,0,0.7)",
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: "rgba(255,255,255,0.16)",
+    borderColor: "rgba(255,255,255,0.2)",
   },
-  readingText: { color: "#F2FFFB", fontSize: 13, fontWeight: "600", letterSpacing: 0.2 },
+  readingText: { color: "#FFFFFF", fontSize: 13, fontWeight: "600", letterSpacing: 0.2 },
   toast: {
     position: "absolute",
     left: 24,
     right: 24,
-    bottom: 172,
+    bottom: 150,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -754,18 +756,18 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 10,
     borderRadius: 18,
-    backgroundColor: "rgba(8,14,16,0.82)",
+    backgroundColor: "rgba(0,0,0,0.8)",
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: "rgba(255,255,255,0.16)",
+    borderColor: "rgba(255,255,255,0.15)",
   },
-  toastText: { color: "rgba(255,255,255,0.9)", fontSize: 12.5, fontWeight: "500", flexShrink: 1 },
+  toastText: { color: "#FFFFFF", fontSize: 12.5, fontWeight: "500", flexShrink: 1 },
   toastAction: { color: "#6EF3C0", fontSize: 12.5, fontWeight: "700" },
   hint: {
     position: "absolute",
     left: 24,
     right: 24,
-    bottom: 132,
-    color: "rgba(255,255,255,0.62)",
+    bottom: 114,
+    color: "rgba(255,255,255,0.7)",
     fontSize: 12,
     fontWeight: "500",
     textAlign: "center",
@@ -776,7 +778,7 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: 0,
-    paddingHorizontal: 20,
+    paddingHorizontal: 24,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
@@ -788,44 +790,23 @@ const styles = StyleSheet.create({
     borderRadius: 22,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "rgba(10,14,16,0.55)",
+    backgroundColor: "rgba(255,255,255,0.12)",
     borderWidth: StyleSheet.hairlineWidth,
-    borderColor: "rgba(255,255,255,0.2)",
+    borderColor: "rgba(255,255,255,0.25)",
   },
   sideIcon: { color: "#FFFFFF", fontSize: 18 },
-  sideLabel: { color: "rgba(255,255,255,0.6)", fontSize: 10.5, fontWeight: "600", letterSpacing: 0.2 },
-  zoomControls: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    backgroundColor: "rgba(10,14,16,0.55)",
-    borderRadius: 22,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: "rgba(255,255,255,0.2)",
-  },
-  zoomButton: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "rgba(255,255,255,0.1)",
-  },
-  zoomText: { color: "#FFFFFF", fontSize: 16, fontWeight: "800" },
-  zoomValue: { color: "rgba(255,255,255,0.9)", fontSize: 13, fontWeight: "700", marginHorizontal: 4 },
-  shutterSlot: { width: 76, height: 76, alignItems: "center", justifyContent: "center" },
+  sideLabel: { color: "rgba(255,255,255,0.7)", fontSize: 10.5, fontWeight: "600", letterSpacing: 0.2 },
+  shutterSlot: { width: 80, height: 80, alignItems: "center", justifyContent: "center" },
   shutterRing: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
-    borderWidth: 3,
-    borderColor: "rgba(255,255,255,0.92)",
+    width: 76,
+    height: 76,
+    borderRadius: 38,
+    borderWidth: 4,
+    borderColor: "#FFFFFF",
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "rgba(0,0,0,0.12)",
+    backgroundColor: "rgba(255,255,255,0.2)",
   },
-  shutterPressed: { opacity: 0.7, transform: [{ scale: 0.96 }] },
-  shutterCore: { width: 54, height: 54, borderRadius: 27, backgroundColor: "#FFFFFF" },
+  shutterPressed: { opacity: 0.8, transform: [{ scale: 0.94 }] },
+  shutterCore: { width: 56, height: 56, borderRadius: 28, backgroundColor: "#FFFFFF" },
 });

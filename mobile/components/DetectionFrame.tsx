@@ -5,29 +5,25 @@ import type { Rect } from "../services/plateDetector";
 
 type Props = {
   /**
-   * Clear (unshadowed) window in preview pixels. While searching this is the
-   * fixed guide; once a plate is detected it is the detected plate box.
+   * Clear (unshadowed) window in preview pixels. Only rendered when a plate
+   * has been detected — while searching nothing is drawn at all.
    */
   target: Rect;
-  /** True once the detection is stable enough to draw the border. */
+  /** True once a plate has been detected and the border should be shown. */
   active: boolean;
 };
 
-const SHADOW_COLOR = "rgba(3,7,9,0.58)";
-const GUIDE_COLOR = "rgba(255,255,255,0.88)";
-const ACTIVE_COLOR = "rgba(255,255,255,0.98)";
-const ANIMATION_MS = 180;
+const CORNER_COLOR = "rgba(255,255,255,0.95)";
+const ANIMATION_MS = 200;
 const CORNER_THICKNESS = 4;
 
 /**
- * QR-scanner style viewfinder: the camera is dimmed everywhere except a clear
- * window, and only the four corners of that window are drawn. While searching,
- * the window stays fixed as a guide. As soon as the local detector finds a
- * plate, the clear window glides onto the detection box so the user sees the
- * border exactly where the plate was detected.
+ * Detection border: only the four corners of the detected plate are drawn.
+ * While searching nothing is rendered — the camera stays clean with no dimming,
+ * no guide window, and no border. When a plate is detected the corners glide
+ * onto the plate so the user sees exactly where it was found.
  *
- * There is deliberately no sweep, pulse, counter or label here. Position, size
- * and opacity are all JS-driven on the same nodes; never mix a
+ * Position, size and opacity are all JS-driven on the same nodes; never mix a
  * `useNativeDriver: true` animation onto these values.
  */
 export function DetectionFrame({ target, active }: Props) {
@@ -38,6 +34,7 @@ export function DetectionFrame({ target, active }: Props) {
   const tint = useRef(new Animated.Value(active ? 1 : 0)).current;
 
   useEffect(() => {
+    if (!active) return;
     const animation = Animated.parallel([
       Animated.timing(x, {
         toValue: target.x,
@@ -76,30 +73,16 @@ export function DetectionFrame({ target, active }: Props) {
     }).start();
   }, [active, tint]);
 
+  if (!active) return null;
+
   const cornerSize = Math.max(
     12,
     Math.min(34, Math.round(Math.min(target.width, target.height) * 0.55)),
   );
-  const cornerColor = active ? ACTIVE_COLOR : GUIDE_COLOR;
   const fillOpacity = tint.interpolate({ inputRange: [0, 1], outputRange: [0, 0.06] });
 
   return (
     <>
-      {/* Four panes dim everything outside the clear window. */}
-      <Animated.View pointerEvents="none" style={[styles.pane, { left: 0, right: 0, top: 0, height: y }]} />
-      <Animated.View
-        pointerEvents="none"
-        style={[styles.pane, { left: 0, right: 0, top: Animated.add(y, height), bottom: 0 }]}
-      />
-      <Animated.View
-        pointerEvents="none"
-        style={[styles.pane, { left: 0, top: y, width: x, height }]}
-      />
-      <Animated.View
-        pointerEvents="none"
-        style={[styles.pane, { left: Animated.add(x, width), right: 0, top: y, height }]}
-      />
-
       <Animated.View
         pointerEvents="none"
         style={[styles.window, { left: x, top: y, width, height }]}
@@ -111,28 +94,28 @@ export function DetectionFrame({ target, active }: Props) {
           style={[
             styles.corner,
             styles.topLeft,
-            { width: cornerSize, height: cornerSize, borderColor: cornerColor },
+            { width: cornerSize, height: cornerSize, borderColor: CORNER_COLOR },
           ]}
         />
         <View
           style={[
             styles.corner,
             styles.topRight,
-            { width: cornerSize, height: cornerSize, borderColor: cornerColor },
+            { width: cornerSize, height: cornerSize, borderColor: CORNER_COLOR },
           ]}
         />
         <View
           style={[
             styles.corner,
             styles.bottomLeft,
-            { width: cornerSize, height: cornerSize, borderColor: cornerColor },
+            { width: cornerSize, height: cornerSize, borderColor: CORNER_COLOR },
           ]}
         />
         <View
           style={[
             styles.corner,
             styles.bottomRight,
-            { width: cornerSize, height: cornerSize, borderColor: cornerColor },
+            { width: cornerSize, height: cornerSize, borderColor: CORNER_COLOR },
           ]}
         />
       </Animated.View>
@@ -141,10 +124,6 @@ export function DetectionFrame({ target, active }: Props) {
 }
 
 const styles = StyleSheet.create({
-  pane: {
-    position: "absolute",
-    backgroundColor: SHADOW_COLOR,
-  },
   window: {
     position: "absolute",
     overflow: "hidden",
